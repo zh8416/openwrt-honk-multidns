@@ -17,16 +17,16 @@ PKG_RELEASE:=2
 CORE_COMMIT:=f7415d0ac505e330cf22bda562719d396e6b9a26
 
 # Immutable source asset tag holding this pin's core archives.
-HONK_SOURCE_TAG?=source-46124989576
-HONK_SOURCE_URL?=https://github.com/kenzok8/openwrt-honk/releases/download/$(HONK_SOURCE_TAG)
+HONK_SOURCE_TAG?=source-f7415d0a-multidns-20261210
+HONK_SOURCE_URL?=https://github.com/zh8416/openwrt-honk-multidns/releases/download/$(HONK_SOURCE_TAG)
 
 -include $(CURDIR)/generated-stage.mk
 
 HONK_ASSET_X86_64?=honk-core-$(CORE_COMMIT)-x86_64.tar.gz
 HONK_ASSET_AARCH64?=honk-core-$(CORE_COMMIT)-aarch64.tar.gz
 HONK_ASSET_ARMV7?=honk-core-$(CORE_COMMIT)-armv7.tar.gz
-HONK_HASH_X86_64?=4993f719bddfcb4974168101b0ce6276b47d6245e382bdbcd49b27b6b77eb852
-HONK_HASH_AARCH64?=03dc59e590f55a5758b7e4af900e2bf3ef3e2f3146aa93bba6c63c448750c584
+HONK_HASH_X86_64?=f28d4f2fd707ea1aca6d6f76c3e2d3b77cb00f5826bfb858c73e9db91b5f5821
+HONK_HASH_AARCH64?=35003c68d5136721deca9b260ac2c053263788f03ea6e670da406306b45b391f
 HONK_HASH_ARMV7?=699907e905759e96ee91ae2adc4eaefab1e72ee731236a0e932e26e861e7b17c
 
 # ARCH_PACKAGES is the package arch (e.g. arm_cortex-a7_neon-vfpv4);

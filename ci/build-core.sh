@@ -67,6 +67,11 @@ fi
 CORE_PATCH="$ROOT/ci/patches/honk-core-config-validate.patch"
 git -C "$WORK_DIR/source" apply --check "$CORE_PATCH"
 git -C "$WORK_DIR/source" apply "$CORE_PATCH"
+
+# multidns failover: cross-protocol DNS primary/backup (comma-separated endpoints, per-segment scheme/SNI)
+FAILOVER_PATCH="$ROOT/ci/patches/honk-core-multidns-failover.patch"
+git -C "$WORK_DIR/source" apply --check "$FAILOVER_PATCH"
+git -C "$WORK_DIR/source" apply "$FAILOVER_PATCH"
 git -C "$WORK_DIR/source" diff --check
 
 TOOLCHAIN=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' "$WORK_DIR/source/rust-toolchain.toml")

@@ -1,0 +1,335 @@
+--- a/crates/honk-config/src/parser/dns.rs
++++ b/crates/honk-config/src/parser/dns.rs
+@@ -383,6 +383,9 @@
+ ///
+ /// Returns `None` when the host is a bare IP (no SNI needed / not useful).
+ fn sni_from_upstream_address(address: &str) -> Option<String> {
++    // Failover upstreams use comma-separated addresses; derive SNI from the
++    // primary only (a bare IP primary yields no SNI).
++    let address = address.split(',').next().unwrap_or(address);
+     let hostport = address.split('/').next().unwrap_or(address);
+     let host = if let Some(rest) = hostport.strip_prefix('[') {
+         rest.split(']').next().unwrap_or(rest)
+--- a/crates/honk-core/src/dns/endpoint.rs
++++ b/crates/honk-core/src/dns/endpoint.rs
+@@ -30,6 +30,9 @@
+     bootstrap_resolver: Option<honk_outbound::bootstrap::BootstrapResolver>,
+     resolved_addr: Option<SocketAddr>,
+     strategy: DnsStrategy,
++    /// Extra DNS server IPs for failover (comma-separated in config).
++    /// The first address stays in `host` for SNI/logging/routing parity.
++    extra_ips: Vec<IpAddr>,
+ }
+ 
+ impl DnsEndpoint {
+@@ -61,7 +64,29 @@
+             anyhow::bail!("empty DNS upstream address");
+         }
+ 
+-        let (hostport, path_raw) = split_hostport_path(address);
++        // Split comma-separated DNS server IPs for primary/backup failover.
++        // The first address remains the primary (`host`/`port`/`path`/`sni`),
++        // the rest are parsed as extra IP literals sharing the primary port.
++        let mut parts = address.split(',').map(str::trim).filter(|p| !p.is_empty());
++        let primary = parts.next().unwrap_or("");
++        if primary.is_empty() {
++            anyhow::bail!("empty DNS upstream address");
++        }
++        let mut extra_ips: Vec<IpAddr> = Vec::new();
++        for extra in parts {
++            // Extra failover entries are IP literals (optionally :port).
++            // A bare hostname is rejected: bootstrap resolution of backups
++            // is intentionally not supported; keep failover deterministic.
++            let (eh, _port) = split_host_port(extra)?;
++            let ip: IpAddr = eh.parse().map_err(|_| {
++                anyhow::anyhow!(
++                    "backup DNS address '{extra}' must be an IP literal, got host '{eh}'"
++                )
++            })?;
++            extra_ips.push(ip);
++        }
++
++        let (hostport, path_raw) = split_hostport_path(primary);
+         let (host, port_opt) = split_host_port(hostport)?;
+ 
+         let default_port = default_port(protocol);
+@@ -89,6 +114,7 @@
+             bootstrap_resolver,
+             resolved_addr: None,
+             strategy,
++            extra_ips,
+         })
+     }
+     pub(crate) fn with_resolved_addr(mut self, address: SocketAddr) -> Self {
+@@ -139,6 +165,13 @@
+             }
+             ips
+         };
++        // Append failover IPs so dialers try them after the primary.
++        let mut ips = ips;
++        for ip in &self.extra_ips {
++            if !ips.contains(ip) {
++                ips.push(*ip);
++            }
++        }
+         let (mut v4, mut v6): (Vec<_>, Vec<_>) = ips
+             .into_iter()
+             .map(|ip| SocketAddr::new(ip, self.port))
+--- a/crates/honk-core/src/dns/policy/canonical.rs
++++ b/crates/honk-core/src/dns/policy/canonical.rs
+@@ -124,8 +124,21 @@
+     for upstream in &config.upstream {
+         writer.string(&exact(&upstream.name, "upstream name")?)?;
+         writer.byte(protocol(upstream.protocol));
++        // Cross-protocol failover: canonical identity uses the primary
++        // endpoint only; failover segments are resolved at query time.
++        let canonical_address = upstream.address.split(',').next().unwrap_or(&upstream.address);
++        let canonical_address = canonical_address
++            .strip_prefix("https://")
++            .or_else(|| canonical_address.strip_prefix("tcp+udp://"))
++            .or_else(|| canonical_address.strip_prefix("udp+tcp://"))
++            .or_else(|| canonical_address.strip_prefix("udp://"))
++            .or_else(|| canonical_address.strip_prefix("tcp://"))
++            .or_else(|| canonical_address.strip_prefix("tls://"))
++            .or_else(|| canonical_address.strip_prefix("quic://"))
++            .or_else(|| canonical_address.strip_prefix("h3://"))
++            .unwrap_or(canonical_address);
+         let endpoint = DnsEndpoint::parse(
+-            &upstream.address,
++            canonical_address,
+             upstream.protocol,
+             upstream.tls_server_name.as_deref(),
+         )
+--- a/crates/honk-core/src/dns/upstream_pool.rs
++++ b/crates/honk-core/src/dns/upstream_pool.rs
+@@ -195,6 +195,65 @@
+         pub(super) transports: parking_lot::Mutex<TransportSlots>,
+         pub(super) udp: parking_lot::Mutex<UdpState>,
+         pub(super) udp_creation: [tokio::sync::Mutex<()>; 2],
++        /// Ordered failover endpoints. Each may use its own protocol/port/path
++        /// (e.g. HTTPS DoH primary with plain UDP backup). Tried only when the
++        /// primary and all its resolved addresses fail.
++        pub(super) failovers: Vec<UpstreamEntry>,
++    }
++
++    fn entry_from_spec(
++        spec: &str,
++        default_protocol: honk_config::types::DnsProtocol,
++        default_sni: Option<&str>,
++        outbound: Option<String>,
++        bootstrap_resolver: Option<honk_outbound::bootstrap::BootstrapResolver>,
++        strategy: DnsStrategy,
++    ) -> anyhow::Result<UpstreamEntry> {
++        use honk_config::types::DnsProtocol as P;
++        let spec = spec.trim();
++        let (protocol, address) = if let Some(rest) = spec.strip_prefix("https://") {
++            (P::Https, rest.to_string())
++        } else if let Some(rest) = spec.strip_prefix("tcp+udp://") {
++            (P::Udp, rest.to_string())
++        } else if let Some(rest) = spec.strip_prefix("udp+tcp://") {
++            (P::Udp, rest.to_string())
++        } else if let Some(rest) = spec.strip_prefix("udp://") {
++            (P::Udp, rest.to_string())
++        } else if let Some(rest) = spec.strip_prefix("tcp://") {
++            (P::Tcp, rest.to_string())
++        } else if let Some(rest) = spec.strip_prefix("tls://") {
++            (P::Tls, rest.to_string())
++        } else if let Some(rest) = spec.strip_prefix("quic://") {
++            (P::Quic, rest.to_string())
++        } else if let Some(rest) = spec.strip_prefix("h3://") {
++            (P::H3, rest.to_string())
++        } else {
++            (default_protocol, spec.to_string())
++        };
++        // Per-endpoint SNI override: host:port/path|sni=example.com
++        // (using | because ? is consumed by the config parser).
++        let (address, sni) = if let Some((base, tail)) = address.split_once("|sni=") {
++            (base.to_string(), Some(tail.trim().to_string()))
++        } else {
++            (address, None)
++        };
++        let sni = sni.as_deref().or(default_sni);
++        let endpoint = DnsEndpoint::parse_with_resolver(
++            &address,
++            protocol,
++            sni,
++            bootstrap_resolver,
++            strategy,
++        )?;
++        Ok(UpstreamEntry {
++            protocol,
++            endpoint,
++            outbound,
++            transports: parking_lot::Mutex::default(),
++            udp: parking_lot::Mutex::new(UdpState::default()),
++            udp_creation: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
++            failovers: Vec::new(),
++        })
+     }
+ 
+     pub(super) fn build_entries(
+@@ -204,22 +263,48 @@
+     ) -> anyhow::Result<HashMap<String, UpstreamEntry>> {
+         let mut entries = HashMap::new();
+         for upstream in upstreams {
+-            let endpoint = DnsEndpoint::parse_with_resolver(
+-                &upstream.address,
+-                upstream.protocol,
+-                upstream.tls_server_name.as_deref(),
+-                bootstrap_resolver,
+-                strategy,
+-            )
+-            .map_err(|error| {
+-                anyhow::anyhow!(
+-                    "invalid upstream '{}' address '{}': {error}",
+-                    upstream.name,
+-                    upstream.address
++            let specs: Vec<&str> = upstream
++                .address
++                .split(',')
++                .map(str::trim)
++                .filter(|s| !s.is_empty())
++                .collect();
++            let first = specs.first().copied().unwrap_or("");
++            // A comma-separated list of bare IP literals is the legacy
++            // same-protocol failover handled inside DnsEndpoint::extra_ips.
++            // Only create entry-level failovers when any spec carries a scheme.
++            let has_scheme = specs.iter().any(|s| s.contains("://"));
++            let mut entry = if has_scheme {
++                entry_from_spec(
++                    first,
++                    upstream.protocol,
++                    upstream.tls_server_name.as_deref(),
++                    upstream.outbound.clone(),
++                    bootstrap_resolver,
++                    strategy,
++                )
++                .map_err(|error| {
++                    anyhow::anyhow!(
++                        "invalid upstream '{}' address '{}': {error}",
++                        upstream.name,
++                        upstream.address
++                    )
++                })?
++            } else {
++                let endpoint = DnsEndpoint::parse_with_resolver(
++                    &upstream.address,
++                    upstream.protocol,
++                    upstream.tls_server_name.as_deref(),
++                    bootstrap_resolver,
++                    strategy,
+                 )
+-            })?;
+-            entries.insert(
+-                upstream.name.clone(),
++                .map_err(|error| {
++                    anyhow::anyhow!(
++                        "invalid upstream '{}' address '{}': {error}",
++                        upstream.name,
++                        upstream.address
++                    )
++                })?;
+                 UpstreamEntry {
+                     protocol: upstream.protocol,
+                     endpoint,
+@@ -227,8 +312,33 @@
+                     transports: parking_lot::Mutex::default(),
+                     udp: parking_lot::Mutex::new(UdpState::default()),
+                     udp_creation: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+-                },
+-            );
++                    failovers: Vec::new(),
++                }
++            };
++            if has_scheme {
++                for spec in specs.iter().skip(1) {
++                    // Failover SNI is derived from the backup host itself,
++                    // never inherited from the primary (which may be a
++                    // hostname). Use |sni=... to override explicitly.
++                    let fb = entry_from_spec(
++                        spec,
++                        upstream.protocol,
++                        None,
++                        upstream.outbound.clone(),
++                        bootstrap_resolver,
++                        strategy,
++                    )
++                    .map_err(|error| {
++                        anyhow::anyhow!(
++                            "invalid failover address '{}' for upstream '{}': {error}",
++                            spec,
++                            upstream.name
++                        )
++                    })?;
++                    entry.failovers.push(fb);
++                }
++            }
++            entries.insert(upstream.name.clone(), entry);
+         }
+         Ok(entries)
+     }
+--- a/crates/honk-core/src/dns/upstream_pool/query.rs
++++ b/crates/honk-core/src/dns/upstream_pool/query.rs
+@@ -663,16 +663,12 @@
+ }
+ 
+ impl UpstreamPool {
+-    async fn query_inner(&self, upstream_name: &str, raw_query: &[u8]) -> anyhow::Result<Vec<u8>> {
+-        debug!(
+-            "UpstreamPool::query called for '{}' ({} bytes)",
+-            upstream_name,
+-            raw_query.len()
+-        );
+-        let entry = self
+-            .entries
+-            .get(upstream_name)
+-            .ok_or_else(|| anyhow::anyhow!("unknown upstream: {upstream_name}"))?;
++    async fn query_entry(
++        &self,
++        upstream_name: &str,
++        entry: &UpstreamEntry,
++        raw_query: &[u8],
++    ) -> anyhow::Result<Vec<u8>> {
+         if entry.protocol == DnsProtocol::Udp {
+             return self.query_datagram(upstream_name, entry, raw_query).await;
+         }
+@@ -766,6 +762,39 @@
+         };
+         Err(error).context(context)
+     }
++
++    async fn query_inner(&self, upstream_name: &str, raw_query: &[u8]) -> anyhow::Result<Vec<u8>> {
++        debug!(
++            "UpstreamPool::query called for '{}' ({} bytes)",
++            upstream_name,
++            raw_query.len()
++        );
++        let entry = self
++            .entries
++            .get(upstream_name)
++            .ok_or_else(|| anyhow::anyhow!("unknown upstream: {upstream_name}"))?;
++        match self.query_entry(upstream_name, entry, raw_query).await {
++            Ok(response) => Ok(response),
++            Err(primary_error) => {
++                let mut last_error = primary_error;
++                for (index, backup) in entry.failovers.iter().enumerate() {
++                    debug!(
++                        target: "honk_core::dns::upstream_pool::failover",
++                        upstream = upstream_name,
++                        backup_index = index,
++                        backup_protocol = ?backup.protocol,
++                        backup_server = %backup.endpoint.host,
++                        "primary failed, trying failover endpoint"
++                    );
++                    match self.query_entry(upstream_name, backup, raw_query).await {
++                        Ok(response) => return Ok(response),
++                        Err(error) => last_error = error,
++                    }
++                }
++                Err(last_error)
++            }
++        }
++    }
+ }
+ 
+ #[async_trait::async_trait]

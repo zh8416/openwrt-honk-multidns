@@ -13,8 +13,8 @@ PKG_SOURCE:=doona-776d7f2b-0a44d3d721ad.tar.gz
 # Each package Makefile is evaluated on its own, so this tag is defined here too
 # instead of relying on the honk package's variable. It must match honk/Makefile:
 # scripts/check.sh enforces that.
-HONK_SOURCE_TAG?=source-46124989576
-PKG_SOURCE_URL?=https://github.com/kenzok8/openwrt-honk/releases/download/$(HONK_SOURCE_TAG)
+HONK_SOURCE_TAG?=source-f7415d0a-multidns-20261210
+PKG_SOURCE_URL?=https://github.com/zh8416/openwrt-honk-multidns/releases/download/$(HONK_SOURCE_TAG)
 PKG_SOURCE_SUBDIR:=doona
 PKG_HASH:=0a44d3d721ad052693b2a2054e1735ecbc61cc4efa0940fa9216d8d6ac089849
 
